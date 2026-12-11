@@ -3144,6 +3144,151 @@
     return done;
   }
 
+  /* v10.3 (10/12/2026, Claudio: "qualquer gravacao feita gera um arquivo pequeno de 4 segundos"): o arquivo estava
+     inteiro, mas a Galeria do Android dizia 3,4 a 4,3 s para todos. O MP4 do MediaRecorder do Chrome e fragmentado
+     (ftyp, moov, moof+mdat, moof+mdat...) e o moov sai com a duracao so do 1o fragmento: mvhd = 0, tkhd e mdhd = o 1o
+     pedaco (~3,5 s a 30 qps). O Android (MediaStore) le o tkhd. Aqui a duracao real de cada faixa (soma das duracoes
+     das amostras de todos os trun) vai para mvhd, tkhd e mdhd, no lugar: mesmo tamanho e mesmos deslocamentos, entao
+     a pasta PROMPTER, a fila do Drive e a deduplicacao por nome e tamanho nao mudam. Le so os cabecalhos das caixas
+     de cima e os moof (pequenos); os mdat sao pulados pelo tamanho. O giro (mp4Rotate) entra na mesma leitura.
+     Qualquer coisa fora do esperado: devolve null e o arquivo segue exatamente como antes. */
+  var Mp4 = {
+    view: function (blob, a, b) { return Up.slurp(blob.slice(a, b)).then(function (ab) { return new DataView(ab); }); },
+    type: function (dv, p) { return String.fromCharCode(dv.getUint8(p + 4), dv.getUint8(p + 5), dv.getUint8(p + 6), dv.getUint8(p + 7)); },
+    u64: function (dv, p) { return dv.getUint32(p) * 4294967296 + dv.getUint32(p + 4); },
+    // caixas dentro de [a, b) de um DataView: fn(tipo, inicio, tamanho, cabecalho); false se alguma caixa estiver cortada
+    kids: function (dv, a, b, fn) {
+      var p = a;
+      while (p + 8 <= b) {
+        var size = dv.getUint32(p), hdr = 8;
+        if (size === 1) { if (p + 16 > b) return false; size = Mp4.u64(dv, p + 8); hdr = 16; } else if (size === 0) size = b - p;
+        if (size < hdr || p + size > b) return false;
+        if (fn(Mp4.type(dv, p), p, size, hdr) === false) return false;
+        p += size;
+      }
+      return p === b;
+    },
+    // caixas de cima do arquivo, lendo 16 bytes de cada (os mdat nao sao lidos)
+    top: function (blob) {
+      var out = [], n = blob.size;
+      var step = function (p) {
+        if (p === n) return out;
+        if (p + 8 > n || out.length > 200000) return null;
+        return Mp4.view(blob, p, Math.min(n, p + 16)).then(function (dv) {
+          var size = dv.getUint32(0), hdr = 8;
+          if (size === 1) { if (dv.byteLength < 16) return null; size = Mp4.u64(dv, 8); hdr = 16; } else if (size === 0) size = n - p;
+          if (size < hdr || p + size > n) return null;
+          out.push({ type: Mp4.type(dv, 0), at: p, size: size });
+          return step(p + size);
+        });
+      };
+      return Promise.resolve(step(0));
+    },
+    // moov: onde ficam as duracoes (mvhd, tkhd e mdhd de cada faixa) e as duracoes padrao (trex)
+    moov: function (dv) {
+      var m = { tracks: [], trex: {} }, ok;
+      ok = Mp4.kids(dv, dv.getUint32(0) === 1 ? 16 : 8, dv.byteLength, function (t, p, s, h) {
+        var b = p + h;
+        if (t === 'mvhd') { var v = dv.getUint8(b); m.mvhd = { v: v, ts: dv.getUint32(b + (v ? 20 : 12)), at: b + (v ? 24 : 16) }; }
+        else if (t === 'mvex') return Mp4.kids(dv, b, p + s, function (t2, p2, s2, h2) { if (t2 === 'trex') m.trex[dv.getUint32(p2 + h2 + 4)] = dv.getUint32(p2 + h2 + 12); });
+        else if (t === 'trak') {
+          var tr = {};
+          var walk = function (a, z) {
+            return Mp4.kids(dv, a, z, function (t2, p2, s2, h2) {
+              var c = p2 + h2, v2 = dv.getUint8(c);
+              if (t2 === 'tkhd') tr.tkhd = { v: v2, id: dv.getUint32(c + (v2 ? 20 : 12)), at: c + (v2 ? 28 : 20) };
+              else if (t2 === 'mdhd') tr.mdhd = { v: v2, ts: dv.getUint32(c + (v2 ? 20 : 12)), at: c + (v2 ? 24 : 16) };
+              else if (t2 === 'mdia') return walk(c, p2 + s2);
+              else if (t2 === 'edts') return false;       // lista de edicao (o Chrome nao poe): nao mexe
+            });
+          };
+          if (!walk(b, p + s) || !tr.tkhd || !tr.mdhd || !tr.mdhd.ts) return false;
+          m.tracks.push(tr);
+        }
+      });
+      return ok && m.mvhd && m.mvhd.ts && m.tracks.length ? m : null;
+    },
+    // soma as duracoes das amostras de um moof em sums[faixa] (unidades da faixa); false se nao reconhecer
+    frag: function (dv, trex, sums) {
+      return Mp4.kids(dv, dv.getUint32(0) === 1 ? 16 : 8, dv.byteLength, function (t, p, s, h) {
+        if (t !== 'traf') return;
+        var id = null, def = null;
+        return Mp4.kids(dv, p + h, p + s, function (t2, p2, s2, h2) {
+          var c = p2 + h2, fl = dv.getUint32(c) & 0xffffff, q;
+          if (t2 === 'tfhd') {
+            id = dv.getUint32(c + 4); q = c + 8;
+            if (fl & 1) q += 8;
+            if (fl & 2) q += 4;
+            def = fl & 8 ? dv.getUint32(q) : (trex[id] || null);
+          } else if (t2 === 'trun') {
+            if (id === null) return false;
+            var cnt = dv.getUint32(c + 4), per = 0, tot = 0;
+            q = c + 8;
+            if (fl & 1) q += 4;
+            if (fl & 4) q += 4;
+            per = (fl & 0x100 ? 4 : 0) + (fl & 0x200 ? 4 : 0) + (fl & 0x400 ? 4 : 0) + (fl & 0x800 ? 4 : 0);
+            if (q + cnt * per > p2 + s2) return false;
+            if (fl & 0x100) { for (var i = 0; i < cnt; i++) tot += dv.getUint32(q + i * per); }
+            else { if (!def) return false; tot = cnt * def; }
+            sums[id] = (sums[id] || 0) + tot;
+          }
+        });
+      });
+    },
+    // grava um inteiro de 32 ou 64 bits (versao da caixa); false se nao couber
+    put: function (dv, at, v, val) {
+      if (!(val >= 0) || val > Number.MAX_SAFE_INTEGER) return false;
+      if (v) { dv.setUint32(at, Math.floor(val / 4294967296)); dv.setUint32(at + 4, val % 4294967296); return true; }
+      if (val > 4294967295) return false;
+      dv.setUint32(at, val);
+      return true;
+    },
+    /* duracao real no moov (e o giro, se houver). Devolve { parts, ms, was } (o arquivo em pedacos, para o Blob
+       final) ou null (nada a fazer, ou algo fora do esperado). maxMs: teto de sanidade (o tempo de relogio gravado) */
+    fix: function (blob, rot, maxMs) {
+      var boxes, mo;
+      return Mp4.top(blob).then(function (b) {
+        boxes = b;
+        if (!boxes) return null;
+        var moovs = boxes.filter(function (x) { return x.type === 'moov'; }), moofs = boxes.filter(function (x) { return x.type === 'moof'; });
+        if (moovs.length !== 1 || !moofs.length || moofs.length > 50000) return null;   // sem fragmentos: o moov ja tem a duracao
+        mo = moovs[0];
+        return Mp4.view(blob, mo.at, mo.at + mo.size).then(function (dv) {
+          var m = Mp4.moov(dv);
+          if (!m) return null;
+          var sums = {}, i = 0;
+          var next = function () {
+            if (i >= moofs.length) return true;
+            var f = moofs[i++];
+            if (f.size > 16 * 1024 * 1024) return false;
+            return Mp4.view(blob, f.at, f.at + f.size).then(function (fv) { return Mp4.frag(fv, m.trex, sums) ? next() : false; });
+          };
+          return Promise.resolve(next()).then(function (ok) {
+            if (!ok) return null;
+            var mvTs = m.mvhd.ts, total = 0, was = 0, bad = false;
+            var plan = m.tracks.map(function (tr) {
+              var media = sums[tr.tkhd.id];
+              if (!(media > 0)) { bad = true; return null; }
+              var cur = tr.tkhd.v ? Mp4.u64(dv, tr.tkhd.at) : dv.getUint32(tr.tkhd.at);
+              var movie = Math.round(media * mvTs / tr.mdhd.ts);
+              if (movie < cur) bad = true;                // a soma nunca e menor que o 1o fragmento: algo nao bateu
+              total = Math.max(total, movie);
+              was = Math.max(was, cur);
+              return { tr: tr, media: media, movie: movie };
+            });
+            if (bad || !total || (maxMs > 0 && total / mvTs * 1000 > maxMs)) return null;
+            if (!Mp4.put(dv, m.mvhd.at, m.mvhd.v, total)) return null;
+            for (var k = 0; k < plan.length; k++) {
+              if (!Mp4.put(dv, plan[k].tr.tkhd.at, plan[k].tr.tkhd.v, plan[k].movie) || !Mp4.put(dv, plan[k].tr.mdhd.at, plan[k].tr.mdhd.v, plan[k].media)) return null;
+            }
+            if (rot) mp4Rotate(dv.buffer, rot);
+            return { parts: [blob.slice(0, mo.at), dv.buffer, blob.slice(mo.at + mo.size)], ms: Math.round(total / mvTs * 1000), was: Math.round(was / mvTs * 1000) };
+          });
+        });
+      }).catch(function () { return null; });
+    }
+  };
+
   function slugName(s) {
     var t = String(s || '');
     if (t.normalize) t = t.normalize('NFD').replace(/[̀-ͯ]/g, '');
@@ -3491,10 +3636,19 @@
           settle();
         });
       };
-      if (!rot || webm || !chunks[0].arrayBuffer) { finish(chunks); return; }
-      chunks[0].arrayBuffer().then(function (buf) {
-        finish(mp4Rotate(buf, rot) ? [new Blob([buf])].concat(chunks.slice(1)) : chunks);
-      }).catch(function () { finish(chunks); });
+      if (webm) { finish(chunks); return; }
+      // o caminho de antes da v10.3: so o giro, no 1o pedaco
+      var plain = function () {
+        if (!rot || !chunks[0].arrayBuffer) { finish(chunks); return; }
+        chunks[0].arrayBuffer().then(function (buf) {
+          finish(mp4Rotate(buf, rot) ? [new Blob([buf])].concat(chunks.slice(1)) : chunks);
+        }).catch(function () { finish(chunks); });
+      };
+      // v10.3: a duracao real no moov (a Galeria do Android mostrava ~4 s), com o giro na mesma leitura (ver Mp4)
+      Mp4.fix(new Blob(chunks), rot, now() - d.getTime() + 10000).then(function (r) {
+        if (!r) { plain(); return; }
+        finish(r.parts);
+      }, plain);
     },
 
     paintClock: function () {
@@ -6394,5 +6548,5 @@
   }
 
   // gancho para teste automatizado (nao afeta o uso)
-  window.__tp = { Space: Space, Lost: Lost, Qm: Qm, Share: Share, Docx: Docx, Fx: Fx, FxUI: FxUI, FxSheet: FxSheet, Peek: Peek, Lay: Lay, SndSpot: SndSpot, Toast: Toast, Prompter: Prompter, Rec: Rec, Up: Up, UpLeave: UpLeave, Guard: Guard, Modes: Modes, Flip: Flip, Folder: Folder, SaveAsk: SaveAsk, Player: Player, Input: Input, Voice: Voice, GDocs: GDocs, Sound: Sound, Gestures: Gestures, settings: settings, keymap: function () { return keymap; }, toNatural: toNatural, swipeToken: swipeToken, Script: Script };
+  window.__tp = { Space: Space, Lost: Lost, Qm: Qm, Share: Share, Docx: Docx, Fx: Fx, FxUI: FxUI, FxSheet: FxSheet, Peek: Peek, Lay: Lay, SndSpot: SndSpot, Toast: Toast, Prompter: Prompter, Rec: Rec, Up: Up, UpLeave: UpLeave, Guard: Guard, Modes: Modes, Flip: Flip, Folder: Folder, SaveAsk: SaveAsk, Player: Player, Input: Input, Voice: Voice, GDocs: GDocs, Sound: Sound, Gestures: Gestures, settings: settings, keymap: function () { return keymap; }, toNatural: toNatural, swipeToken: swipeToken, Script: Script, Mp4: Mp4 };
 })();
